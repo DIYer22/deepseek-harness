@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { CONNECT_PATH } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionInteractions } from './types.ts'
-import { credentialKey } from '@deepseek-ai/dsh-credentials'
+import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import type {
   ConnectionIndexRequest,
@@ -14,6 +14,7 @@ import type {
 
 const AUTH_RECORD_KEY = credentialKey('client-connection', 'browser-session')
 const DAY_MILLISECONDS = 24 * 60 * 60 * 1000
+const BROWSER_STORAGE_AGE = 400 * DAY_MILLISECONDS
 const SECRET_BYTES = 32
 const TOKEN_QUERY = 'token'
 const COOKIE_PREFIX = 'dsh-auth-'
@@ -42,11 +43,12 @@ interface BrowserCookiePayload {
   readonly version: typeof COOKIE_PAYLOAD_VERSION
   readonly authority: string
   readonly issuedAt: number
-  readonly expiresAt: number
+  readonly expiresAt: number | null
 }
 
 interface ApiCookiePayload extends Omit<BrowserCookiePayload, 'version'> {
   readonly version: 2
+  readonly expiresAt: number
   readonly id: PeerId
 }
 
@@ -226,8 +228,11 @@ function decodeCookie(value: string, secret: Buffer): CookiePayload | undefined 
     || (decoded.version !== COOKIE_PAYLOAD_VERSION && decoded.version !== 2)
     || version !== `v${decoded.version}`
     || typeof decoded.authority !== 'string'
-    || typeof decoded.issuedAt !== 'number' || !Number.isSafeInteger(decoded.issuedAt)
-    || typeof decoded.expiresAt !== 'number' || !Number.isSafeInteger(decoded.expiresAt)) return undefined
+    || typeof decoded.issuedAt !== 'number' || !Number.isSafeInteger(decoded.issuedAt)) return undefined
+  if (decoded.version === COOKIE_PAYLOAD_VERSION && decoded.expiresAt === null) {
+    return { version: COOKIE_PAYLOAD_VERSION, authority: decoded.authority, issuedAt: decoded.issuedAt, expiresAt: null }
+  }
+  if (typeof decoded.expiresAt !== 'number' || !Number.isSafeInteger(decoded.expiresAt)) return undefined
   const payload = { authority: decoded.authority, issuedAt: decoded.issuedAt, expiresAt: decoded.expiresAt }
   if (decoded.version === COOKIE_PAYLOAD_VERSION) return { version: COOKIE_PAYLOAD_VERSION, ...payload }
   if (typeof decoded.id !== 'string' || decoded.id.length === 0) return undefined
@@ -261,6 +266,7 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
 export class BrowserAuth {
   private readonly launchToken: string
   private readonly maxAgeMilliseconds: number
+  private readonly persistentBrowser: boolean
 
   private constructor(
     processOwner: object,
@@ -268,7 +274,8 @@ export class BrowserAuth {
     maxAgeDays: number,
   ) {
     this.launchToken = processLaunchToken(processOwner)
-    this.maxAgeMilliseconds = maxAgeDays * DAY_MILLISECONDS
+    this.persistentBrowser = maxAgeDays === 0
+    this.maxAgeMilliseconds = (maxAgeDays || 30) * DAY_MILLISECONDS
     if (!Number.isSafeInteger(this.maxAgeMilliseconds)
       || !Number.isSafeInteger(Date.now() + this.maxAgeMilliseconds)) {
       throw new Error('host-authentication-token: cookieMaxAgeDays exceeds the safe timestamp range')
@@ -288,7 +295,28 @@ export class BrowserAuth {
     credentials: CredentialProvider,
     maxAgeDays: number,
   ): Promise<BrowserAuth> {
-    return new BrowserAuth(processOwner, await initializeSecret(credentials), maxAgeDays)
+    const secret = await initializeSecret(credentials)
+    if (maxAgeDays === 0) {
+      const key = await credentials.resolve(credentialRef('DEEPSEEK_API_KEY'))
+      if (key?.source === 'file' && !PROCESS_LAUNCH_TOKENS.has(processOwner)) {
+        const token = createHmac('sha256', secret).update('dsh/web/launch-token/v1\0').update(key.value).digest('base64url')
+        PROCESS_LAUNCH_TOKENS.set(processOwner, token)
+      }
+    }
+    return new BrowserAuth(processOwner, secret, maxAgeDays)
+  }
+
+  renewBrowserCookie(request: ConnectionTrustRequest, secure: boolean): string | undefined {
+    const payload = this.authenticate(request, secure)
+    return payload?.version === COOKIE_PAYLOAD_VERSION ? this.browserCookie(payload.authority, secure) : undefined
+  }
+
+  private browserCookie(authority: string, secure: boolean): string {
+    const issuedAt = Date.now()
+    const age = this.persistentBrowser ? BROWSER_STORAGE_AGE : this.maxAgeMilliseconds
+    const expiresAt = this.persistentBrowser ? null : issuedAt + age
+    const value = encodeCookie({ version: COOKIE_PAYLOAD_VERSION, authority, issuedAt, expiresAt }, this.secret)
+    return sessionCookie(cookieName(authority), value, issuedAt + age, Math.floor(age / 1000), secure)
   }
 
   /**
@@ -326,16 +354,8 @@ export class BrowserAuth {
       const authority = requestAudience(req.headers, secure)
       if (req.method === 'GET' && url.pathname === '/' && tokens.length === 1
         && authority !== undefined && tokenMatches(tokens.join(''), this.launchToken)) {
-        const issuedAt = Date.now()
-        const expiresAt = issuedAt + this.maxAgeMilliseconds
-        const value = encodeCookie({
-          version: COOKIE_PAYLOAD_VERSION,
-          authority,
-          issuedAt,
-          expiresAt,
-        }, this.secret)
         const name = cookieName(authority)
-        const minted = sessionCookie(name, value, expiresAt, Math.floor(this.maxAgeMilliseconds / 1000), secure)
+        const minted = this.browserCookie(authority, secure)
         const superseded = supersededCookieNames(header(req.headers, 'cookie'), name)
           .map(other => sessionCookie(other, '', 0, 0, secure))
         res.writeHead(303, {
@@ -438,8 +458,11 @@ export class BrowserAuth {
     const payload = decodeCookie(value, this.secret)
     if (payload === undefined || payload.authority !== authority) return undefined
     const now = Date.now()
-    if (payload.issuedAt > now || payload.expiresAt <= now || payload.expiresAt <= payload.issuedAt
-      || payload.expiresAt - payload.issuedAt > this.maxAgeMilliseconds) return undefined
+    if (payload.issuedAt > now) return undefined
+    if (payload.expiresAt === null) return this.persistentBrowser ? payload : undefined
+    if (payload.expiresAt <= now || payload.expiresAt <= payload.issuedAt) return undefined
+    if ((!this.persistentBrowser || payload.version === 2)
+      && payload.expiresAt - payload.issuedAt > this.maxAgeMilliseconds) return undefined
     return payload
   }
 

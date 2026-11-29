@@ -303,6 +303,8 @@ export function normalizeBindAddress(host: string): string {
  * @returns the URL host, or `undefined` when a non-loopback interface zone id makes the address inexpressible in a URL.
  */
 export function bindUrlHost(host: string): string | undefined {
+  const parsed = parseIpLiteral(host)
+  if (parsed !== undefined && isWildcardAddress(parsed)) return parsed instanceof ipaddr.IPv4 ? '127.0.0.1' : '[::1]'
   const zoneAt = host.indexOf('%')
   const bare = zoneAt === -1 ? host : host.slice(0, zoneAt)
   if (!isLoopbackHost(bare) && zoneAt !== -1) return undefined
@@ -434,9 +436,6 @@ export class WebServer extends Service {
     host: z.transform(z.string(), (value) => {
       const parsed = parseIpLiteral(value)
       if (parsed === undefined) throw notLiteralError(value)
-      if (isWildcardAddress(parsed)) {
-        throw new Error(`webserver: host ${JSON.stringify(value)} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address of a local interface instead`)
-      }
       return value
     }).required(),
     port: z.natural().max(65535).required(),

@@ -20,7 +20,7 @@ export interface Config {
 
 /** Validate cookie lifetime before preparing the token implementation. */
 export const Config: z<Config> = z.object({
-  cookieMaxAgeDays: z.natural().min(1).default(30),
+  cookieMaxAgeDays: z.natural().default(30),
 })
 
 /**
@@ -53,6 +53,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (facts.socket?.destroyed || response.destroyed || facts.signal?.aborted) return
       if (!active) { await next(); return }
       const url = new URL(request.url ?? '/', 'http://dsh.invalid')
+      if (config.cookieMaxAgeDays === 0 && request.method === 'GET' && request.url === '/' && facts.socket !== undefined) {
+        const cookie = auth.renewBrowserCookie(request, webCtx.webServer.protocol === 'https:')
+        if (cookie !== undefined) {
+          response.setHeader('cache-control', 'no-store')
+          response.appendHeader('set-cookie', cookie)
+        }
+      }
       if (url.pathname !== '/' || !url.searchParams.has('token')) {
         await next()
         return
