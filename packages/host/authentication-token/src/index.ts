@@ -33,7 +33,7 @@ type ResolvedConfig = Config & Required<Pick<Config, 'browserLogout' | 'logoutCl
 
 /** Validate Cookie lifetime, logout policy and transport deadlines. */
 export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
-  cookieMaxAgeDays: z.natural().min(1).default(30),
+  cookieMaxAgeDays: z.natural().default(30),
   browserLogout: z.union(['none', 'revoke']).default('revoke'),
   logoutRealm: z.string().min(1),
   logoutCloseTimeoutMs: z.natural().min(1).max(2_147_483_647).default(3000),
@@ -97,6 +97,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const facts: ConnectionTrustRequest = request
       if (facts.socket?.destroyed || response.destroyed || facts.signal?.aborted) return
       const url = new URL(request.url ?? '/', 'http://dsh.invalid')
+      if (resolved.cookieMaxAgeDays === 0 && request.method === 'GET' && request.url === '/' && facts.socket !== undefined) {
+        const cookie = auth.renewBrowserCookie(request, webCtx.webServer.protocol === 'https:')
+        if (cookie !== undefined) {
+          response.setHeader('cache-control', 'no-store')
+          response.appendHeader('set-cookie', cookie)
+        }
+      }
       if (url.pathname !== '/' || !url.searchParams.has('token')) {
         await next()
         return
